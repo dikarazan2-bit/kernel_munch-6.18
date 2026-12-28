@@ -8,7 +8,7 @@
 #include <linux/string.h>
 
 #include "infra/symbol_resolver.h"
-#include "hook/lsm_hook.h"
+#include "hook/lsm_hook_magic.h"
 #include "hook/patch_memory.h"
 #include "klog.h" // IWYU pragma: keep
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -343,12 +343,7 @@ int ksu_lsm_hook(struct ksu_lsm_hook *hook)
                     hook->list.head = head;
                     hook->list.list.next = NULL;
                     hook->list.list.pprev = &head->first;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-                    static const struct lsm_id ksu_lsm_id = { .name = "ksu", .id = 0 };
-                    hook->list.lsmid = &ksu_lsm_id;
-#else
                     hook->list.lsm = "ksu";
-#endif
                     *(void **)((char *)selected_entry + hook->hook_offset) = hook->replacement;
                     selected_slot = (void **)&head->first;
                     selected_origin = NULL;
@@ -458,12 +453,12 @@ void ksu_unregister_lsm_hook(struct ksu_lsm_hook *hook)
     ksu_lsm_unhook(hook);
 }
 
-void __init ksu_lsm_hook_init(void)
+void __init ksu_lsm_hook_magic_init(void)
 {
     pr_info("lsm_hook: init, tracked hooks=%d\n", READ_ONCE(ksu_lsm_hook_count));
 }
 
-void __exit ksu_lsm_hook_exit(void)
+void __exit ksu_lsm_hook_magic_exit(void)
 {
     struct ksu_lsm_hook *hooks[ARRAY_SIZE(ksu_lsm_hook_entries)];
     int count;

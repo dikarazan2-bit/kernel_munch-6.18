@@ -1,0 +1,194 @@
+name: Build POCO F4 6.18 Celestine Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_tag:
+        description: "Optional suffix for the output zip name"
+        required: false
+        default: "noroiSU-SuSFS-15A"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies and LLVM/Clang 22
+        run: |
+          sudo apt-get update
+          sudo apt-get remove -y dwarves clang lld llvm || true
+          sudo apt-get install -y \
+            bc bison build-essential ca-certificates cmake cpio curl \
+            device-tree-compiler flex git gnupg \
+            libdw-dev libelf-dev libssl-dev lsb-release \
+            python3 wget zip zlib1g-dev
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get update
+          sudo apt-get install -y clang-22 lld-22 llvm-22
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          export PATH="/usr/lib/llvm-22/bin:$PATH"
+          which clang && clang --version
+          which ld.lld && ld.lld --version
+
+      - name: Build and install pahole v1.30
+        run: |
+          git clone --depth=1 --recurse-submodules -b v1.30 https://github.com/acmel/dwarves.git /tmp/dwarves
+          cmake -S /tmp/dwarves -B /tmp/dwarves/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build /tmp/dwarves/build -j"$(nproc)"
+          sudo cmake --install /tmp/dwarves/build
+          sudo ldconfig
+          rm -rf /tmp/dwarves
+          which pahole
+          pahole --version
+
+      - name: Configure kernel (exact Beta4 raw fragment merge)
+        run: |
+          mkdir -p out
+          ./scripts/kconfig/merge_config.sh -m -O out \
+            arch/arm64/configs/gki_defconfig \
+            arch/arm64/configs/munch.fragment \
+            arch/arm64/configs/munch-camera.fragment
+          make ARCH=arm64 LLVM=1 O=out olddefconfig
+
+          echo "=== VERIFY CONFIG ==="
+          grep -E "^(CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_NOMOUNT=|CONFIG_EFI=|CONFIG_TMPFS_XATTR=|CONFIG_STACKPROTECTOR_PER_TASK=|CONFIG_DEBUG_INFO_BTF=|CONFIG_LTO_|CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE|CONFIG_SCSI_UFS_VARIABLE_SG_ENTRY_SIZE)" out/.config | sort
+
+          for sym in \
+            CONFIG_KSU=y \
+            CONFIG_KSU_SUSFS=y \
+            CONFIG_KSU_MULTI_MANAGER_SUPPORT=y \
+            CONFIG_NOMOUNT=y \
+            CONFIG_EFI=y \
+            CONFIG_TMPFS_XATTR=y \
+            CONFIG_STACKPROTECTOR_PER_TASK=y; do
+            grep -qx "$sym" out/.config || { echo "MISSING REQUIRED CONFIG: $sym"; exit 1; }
+          done
+
+          for bad in \
+            CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE=y \
+            CONFIG_SCSI_UFS_VARIABLE_SG_ENTRY_SIZE=y; do
+            if grep -qx "$bad" out/.config; then
+              echo "UNEXPECTED GKI HACK LEAK: $bad"
+              exit 1
+            fi
+          done
+
+          make ARCH=arm64 LLVM=1 O=out -j"$(nproc)" \
+            headers_install security/selinux/
+
+      - name: Build Image, base DTB, and overlay DTBO
+        run: |
+          make ARCH=arm64 LLVM=1 O=out -j"$(nproc)" \
+            Image \
+            qcom/sm8250-xiaomi-munch-base.dtb \
+            qcom/sm8250-xiaomi-munch-overlay.dtbo
+          ls -lh \
+            out/arch/arm64/boot/Image \
+            out/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch-base.dtb \
+            out/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch-overlay.dtbo
+
+      - name: Package AnyKernel3 flashable zip
+        env:
+          KERNEL_TAG: ${{ inputs.kernel_tag || 'noroiSU-SuSFS-15A' }}
+        run: |
+          KREL="$(cat out/include/config/kernel.release)"
+          SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+          DATE_STR="$(date +%y%m%d-%H%M)"
+          ZIP_NAME="${KREL}-POCOF4-${KERNEL_TAG}-${DATE_STR}.zip"
+
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          rm -rf ak3/.git ak3/README.md ak3/modules ak3/patch ak3/ramdisk \
+            ak3/tools/fec ak3/tools/httools_static ak3/tools/lptools_static \
+            ak3/tools/magiskpolicy ak3/tools/snapshotupdater_static
+
+          cp out/arch/arm64/boot/Image ak3/Image
+          cp out/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch-base.dtb ak3/dtb
+
+          python3 - <<'PY'
+          import struct
+          with open("out/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch-overlay.dtbo", "rb") as f:
+              dtbo = f.read()
+          header = struct.pack(">8I", 0xd7b7ab1e, 64 + len(dtbo), 32, 32, 1, 32, 4096, 0)
+          entry = struct.pack(">8I", len(dtbo), 64, 0, 0, 0, 0, 0, 0)
+          with open("ak3/dtbo.img", "wb") as f:
+              f.write(header + entry + dtbo)
+          print(f"Created ak3/dtbo.img ({64 + len(dtbo)} bytes)")
+          PY
+
+          cat > ak3/anykernel.sh <<EOF
+          ### AnyKernel3 script for ACK 6.18 on the POCO F4 (munch)
+          ## AnyKernel3 by osm0sis @ xda-developers
+
+          properties() { '
+          kernel.string=${KREL} for POCO F4 (munch) (${SHORT_SHA})
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=munch
+          device.name2=munchin
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          ## boot: Image, the ramdisk of the slot stays
+          BLOCK=boot;
+          IS_SLOT_DEVICE=1;
+          SLOT_SELECT=active;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=0;
+          NO_MAGISK_CHECK=1;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+
+          ## vendor_boot: dtb, the ramdisk of the slot stays
+          BLOCK=vendor_boot;
+          reset_ak;
+
+          split_boot;
+          # the command line of the stock kernel has a bounce buffer of 4 MiB only
+          patch_cmdline "swiotlb=2048" "";
+          patch_cmdline "panic=5" "panic=5";
+          # debug switches of older zips of this kernel
+          patch_cmdline "nmi_watchdog=panic" "";
+          patch_cmdline "sysctl.kernel.softlockup_panic=1" "";
+          # full kernel log, only mkzip.sh LOG=1 switches it on
+          patch_cmdline "ignore_loglevel" "";
+          patch_cmdline "log_buf_len=16M" "";
+          flash_boot;
+
+          ## dtbo
+          flash_generic dtbo;
+          EOF
+
+          (cd ak3 && zip -r9 "../${ZIP_NAME}" .)
+          ls -lh "${ZIP_NAME}"
+          unzip -l "${ZIP_NAME}"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload kernel zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: POCO-F4-6.18-Celestine-noroiSU-SuSFS
+          path: ${{ env.ZIP_NAME }}
+          retention-days: 14

@@ -99,6 +99,22 @@ jobs:
             out/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch-base.dtb \
             out/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch-overlay.dtbo
 
+          echo "=== VERIFY DTB / DTBO NODE NAMES (/soc & dwc3@a600000) ==="
+          dtc -I dtb -O dts -q out/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch-base.dtb > /tmp/base.dts
+          dtc -I dtb -O dts -q out/arch/arm64/boot/dts/qcom/sm8250-xiaomi-munch-overlay.dtbo > /tmp/overlay.dts
+          grep -qE '^\s+soc \{' /tmp/base.dts || { echo "MISSING /soc node in base DTB"; exit 1; }
+          grep -q 'dwc3@a600000' /tmp/base.dts || { echo "MISSING dwc3@a600000 node in base DTB"; exit 1; }
+          if grep -q 'soc@0' /tmp/base.dts /tmp/overlay.dts; then
+            echo "UNEXPECTED soc@0 IN DTB/DTBO:"
+            grep -n 'soc@0' /tmp/base.dts /tmp/overlay.dts | head -n 20
+            exit 1
+          fi
+          if grep -q 'usb@a600000' /tmp/base.dts; then
+            echo "UNEXPECTED usb@a600000 IN BASE DTB"
+            exit 1
+          fi
+          echo "DTB/DTBO node path verification PASSED"
+
       - name: Package AnyKernel3 flashable zip
         env:
           KERNEL_TAG: ${{ inputs.kernel_tag || 'noroiSU-SuSFS-15A' }}
